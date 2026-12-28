@@ -1,0 +1,67 @@
+{
+  "authentic_is_identified": false,
+  "files": {
+    "LICENSE": {
+      "bytes": 156,
+      "sha256": "9408e059a9a6b62d71ce1c50b9cc94dfe8bef127a8de515a208b995af914b7cd"
+    },
+    "motg.py": {
+      "bytes": 26182,
+      "sha256": "1d6b402bf8f4b9e5cd9b08a835d5ff0e04283f3cbef1eff524df9b1bde0d539a"
+    },
+    "motg_blake3.py": {
+      "bytes": 5097,
+      "sha256": "18e70624ca71374e7a6ad75950cf0628420efbbe3cb8403ccfbc231702ec28d2"
+    },
+    "motg_ed25519.py": {
+      "bytes": 7092,
+      "sha256": "8aa330c39900434c192222ffa5d148168c9dab33079ea2611a6d683587dc643b"
+    },
+    "motg_l2.py": {
+      "bytes": 21624,
+      "sha256": "d8a15df4b305523854b3cfaac145168ebd6be806abc8226ca94d19c38616c705"
+    },
+    "motg_l3.py": {
+      "bytes": 27333,
+      "sha256": "374ae83b6038e89b093057a68ce92063cb3fef1f1cd5fad8d0770d3b4321bbec"
+    }
+  },
+  "format": 1,
+  "full_twin": "muse-operator-pages/motg",
+  "id": "MOTG-001",
+  "levels": {
+    "1": {
+      "built": true,
+      "claims": [
+        "readable"
+      ]
+    },
+    "2": {
+      "built": true,
+      "claims": [
+        "readable",
+        "intact"
+      ]
+    },
+    "3": {
+      "built": true,
+      "claims": [
+        "readable",
+        "intact",
+        "authentic"
+      ]
+    },
+    "4": {
+      "built": false,
+      "claims": []
+    }
+  },
+  "license": "proprietary",
+  "never_claim": [
+    "confidential"
+  ],
+  "sold": false,
+  "status": "proposed",
+  "variant": "lite-machine-only",
+  "version": "0.1.0"
+}
