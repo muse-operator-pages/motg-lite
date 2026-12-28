@@ -1,13 +1,15 @@
 {
   "authentic_is_identified": false,
+  "copyright": "(c) 2026 Operator Pages LLC. All rights reserved.",
+  "date": "2026-12-28",
   "files": {
     "LICENSE": {
       "bytes": 156,
       "sha256": "9408e059a9a6b62d71ce1c50b9cc94dfe8bef127a8de515a208b995af914b7cd"
     },
     "motg.py": {
-      "bytes": 26182,
-      "sha256": "1d6b402bf8f4b9e5cd9b08a835d5ff0e04283f3cbef1eff524df9b1bde0d539a"
+      "bytes": 29521,
+      "sha256": "84caecc287d7aae28b7040bf6baf2be5ecd746465c153d82d017165305bee90e"
     },
     "motg_blake3.py": {
       "bytes": 5097,
@@ -18,12 +20,12 @@
       "sha256": "8aa330c39900434c192222ffa5d148168c9dab33079ea2611a6d683587dc643b"
     },
     "motg_l2.py": {
-      "bytes": 21624,
-      "sha256": "d8a15df4b305523854b3cfaac145168ebd6be806abc8226ca94d19c38616c705"
+      "bytes": 21544,
+      "sha256": "abb467981486b6aadbb988589ee41a6a916adb9375bc490a1a2282fc49b32c20"
     },
     "motg_l3.py": {
-      "bytes": 27333,
-      "sha256": "374ae83b6038e89b093057a68ce92063cb3fef1f1cd5fad8d0770d3b4321bbec"
+      "bytes": 27998,
+      "sha256": "6660a7771f17352ec7af5655816bf4a4734299eb62c45ac47a70eff90451d1db"
     }
   },
   "format": 1,
@@ -34,14 +36,16 @@
       "built": true,
       "claims": [
         "readable"
-      ]
+      ],
+      "status": "frozen"
     },
     "2": {
       "built": true,
       "claims": [
         "readable",
         "intact"
-      ]
+      ],
+      "status": "proposed_sandbox"
     },
     "3": {
       "built": true,
@@ -49,14 +53,22 @@
         "readable",
         "intact",
         "authentic"
-      ]
+      ],
+      "status": "proposed_sandbox"
     },
     "4": {
       "built": false,
-      "claims": []
+      "claims": [],
+      "status": "not_built"
     }
   },
   "license": "proprietary",
+  "limits": {
+    "encrypted": false,
+    "identification": "manual public key comparison by holder",
+    "provider_import": false,
+    "python_formally_verified": false
+  },
   "never_claim": [
     "confidential"
   ],

@@ -151,6 +151,45 @@ def _check_timestamp(value, path: str) -> None:
         _refuse(f"{path}: not a real date/time")
 
 
+def _timestamp_key(value, path: str):
+    """Exact ordering key for an RFC 3339 UTC Z timestamp.
+
+    OP-D-20261228-31: fractional seconds are compared at full
+    precision, never truncated to microseconds — a 100 ns step
+    backwards (.0000001 -> .0000000) must still order backwards.
+    The trimmed fraction compares lexicographically as a decimal
+    fraction (first differing digit decides; a trimmed prefix is
+    smaller because the longer form's extra digits are not all
+    zero), so arbitrary fractional digits stay exact."""
+    _check_timestamp(value, path)
+    body = value[:-1]
+    head, dot, frac = body.partition(".")
+    second = datetime.strptime(head, "%Y-%m-%dT%H:%M:%S")
+    return (second, frac.rstrip("0") if dot else "")
+
+
+def _check_path(value, what: str) -> Path:
+    """OP-D-20261228-34: a wrong-typed path is a MotgRefusal,
+    never a TypeError crash from Path()/os.open()."""
+    if isinstance(value, (str, bytes, os.PathLike)):
+        try:
+            return Path(os.fsdecode(value))
+        except (TypeError, ValueError):
+            pass
+    _refuse(f"{what}: path must be a string or path-like")
+
+
+def _check_records_arg(value, what: str, allow_empty: bool) -> list:
+    """OP-D-20261228-34: records arguments are a list/tuple of
+    record objects; anything else refuses, never TypeErrors."""
+    if not isinstance(value, (list, tuple)):
+        _refuse(f"{what}: records must be a list of record objects")
+    if not allow_empty and not value:
+        _refuse(f"{what}: at least one new record is required "
+                "(a zero-record append is not growth)")
+    return list(value)
+
+
 def _check_uuid4(value, path: str) -> None:
     if not isinstance(value, str) or not _UUID4_RE.match(value):
         _refuse(f"{path}: must be a lowercase UUID version-4 string")
@@ -210,8 +249,12 @@ def _validate_structural(pkg) -> dict:
                 "(only 1 is readable here; higher files are never "
                 "partially read or re-saved)")
     _check_uuid4(pkg["package_id"], "package.package_id")
-    _check_timestamp(pkg["created_at"], "package.created_at")
-    _check_timestamp(pkg["updated_at"], "package.updated_at")
+    if _timestamp_key(pkg["updated_at"], "package.updated_at") < \
+            _timestamp_key(pkg["created_at"], "package.created_at"):
+        # OP-D-20261228-30: writer claims, but they must cohere —
+        # a package cannot have been updated before it was created.
+        _refuse("package.updated_at: earlier than created_at — "
+                "refusing (timestamps must cohere)")
     if "owner_label" in pkg:
         _check_string(pkg["owner_label"], "package.owner_label")
 
@@ -326,6 +369,7 @@ def _read_bounded(path, limit: int, what: str) -> bytes:
     Refuses FIFOs/devices/directories before reading (a FIFO would hang
     the reader) and never loads an unbounded file into memory.
     """
+    path = _check_path(path, what)
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -358,9 +402,15 @@ def _now_z() -> str:
 def _prepare_record(record, recorded_at: str | None) -> dict:
     if not isinstance(record, dict):
         _refuse("record: must be an object")
-    record = copy.deepcopy(record)
+    try:
+        record = copy.deepcopy(record)
+    except Exception:
+        # OP-D-20261228-34: uncopyable values (locks etc.) refuse
+        # cleanly; validation would reject the type anyway.
+        _refuse("record: values must be plain JSON types")
     record.setdefault("record_id", str(uuid.uuid4()))
-    record.setdefault("recorded_at", recorded_at or _now_z())
+    record.setdefault("recorded_at",
+                      recorded_at if recorded_at is not None else _now_z())
     return record
 
 
@@ -368,13 +418,15 @@ def create_package(records, owner_label: str | None = None,
                    package_id: str | None = None,
                    created_at: str | None = None) -> dict:
     """Build a new L1 package dict (validate via canonical_bytes)."""
-    ts = created_at or _now_z()
+    records = _check_records_arg(records, "create", allow_empty=True)
+    ts = created_at if created_at is not None else _now_z()
     pkg = {
         "created_at": ts,
         "declared_level": DECLARED_LEVEL,
         "format": FORMAT,
         "motg": MOTG,
-        "package_id": package_id or str(uuid.uuid4()),
+        "package_id": package_id if package_id is not None
+        else str(uuid.uuid4()),
         "records": [_prepare_record(r, ts) for r in records],
         "updated_at": ts,
     }
@@ -392,7 +444,13 @@ def append_records(pkg: dict, new_records,
     array order stays append order.
     """
     validate_package(pkg)
-    ts = updated_at or _now_z()
+    new_records = _check_records_arg(new_records, "append",
+                                     allow_empty=False)
+    ts = updated_at if updated_at is not None else _now_z()
+    if _timestamp_key(ts, "package.updated_at") < \
+            _timestamp_key(pkg["updated_at"], "package.updated_at"):
+        # OP-D-20261228-30: L1 append mirrors the L2/L3 controls.
+        _refuse("append: updated_at moves backwards — refusing")
     out = copy.deepcopy(pkg)
     out["records"] = list(pkg["records"]) + [
         _prepare_record(r, ts) for r in new_records]
@@ -431,6 +489,15 @@ def _check_append_only(old: dict, new: dict) -> None:
     old_records, new_records = old["records"], new["records"]
     if len(new_records) < len(old_records):
         _refuse("save: records were removed — history is append-only")
+    if len(new_records) == len(old_records):
+        # OP-D-20261228-30: zero-growth overwrite (metadata-only
+        # change over existing history) is not growth; identical
+        # bytes are the no-op, handled before this check.
+        _refuse("save: no record growth — a metadata-only change "
+                "does not overwrite history")
+    if _timestamp_key(new["updated_at"], "package.updated_at") < \
+            _timestamp_key(old["updated_at"], "package.updated_at"):
+        _refuse("save: updated_at moves backwards — refusing")
     for i, old_rec in enumerate(old_records):
         if _record_bytes(new_records[i]) != _record_bytes(old_rec):
             _refuse(f"save: records[{i}] bytes changed for existing "
@@ -491,7 +558,7 @@ def save_package(path, pkg: dict) -> str:
     default); an existing package keeps its current mode.
     """
     data = canonical_bytes(pkg)
-    path = Path(path)
+    path = _check_path(path, "save")
     if path.is_symlink():
         _refuse("save: destination is a symlink; refusing to write through it")
     mode = 0o600
@@ -529,15 +596,15 @@ def transfer_package(src, dest) -> str:
     no-op. The byte comparison proves the copy matches the bytes
     read — at L1 that is not an integrity claim about the package.
     """
+    dest = _check_path(dest, "transfer")
     pkg, data = read_package(src)
-    dest = Path(dest)
     if dest.is_symlink():
         _refuse("transfer: destination is a symlink; refusing")
     if dest.is_dir() or not dest.name.endswith(".motg.json"):
         # A destination that is not a package filename is a directory
         # (e.g. a USB mount); create it and keep the source name.
         dest.mkdir(parents=True, exist_ok=True)
-        dest = dest / Path(src).name
+        dest = dest / _check_path(src, "transfer").name
         if dest.is_symlink():
             _refuse("transfer: destination is a symlink; refusing")
     if dest.exists():

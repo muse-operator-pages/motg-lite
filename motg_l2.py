@@ -41,8 +41,6 @@ import os
 import re
 import stat
 import sys
-from datetime import datetime, timezone
-from pathlib import Path
 
 import motg
 from motg import MotgRefusal, _refuse
@@ -76,18 +74,13 @@ def _record_canonical_bytes(record) -> bytes:
     return _canonical_json_bytes(record)
 
 
-def _parse_timestamp(value, path: str) -> datetime:
-    """RFC 3339 UTC Z timestamp as an instant (writer claim, but its
-    ordering across appends must still cohere)."""
-    motg._check_timestamp(value, path)
-    body = value[:-1]
-    if "." in body:
-        head, frac = body.split(".", 1)
-        body = head + "." + (frac + "000000")[:6]
-        dt = datetime.strptime(body, "%Y-%m-%dT%H:%M:%S.%f")
-    else:
-        dt = datetime.strptime(body, "%Y-%m-%dT%H:%M:%S")
-    return dt.replace(tzinfo=timezone.utc)
+def _parse_timestamp(value, path: str):
+    """Exact ordering key for an RFC 3339 UTC Z timestamp (writer
+    claim, but its ordering across appends must still cohere).
+    OP-D-20261228-31: full fractional precision, never truncated
+    to microseconds — 100 ns backwards still orders backwards.
+    Keys are only compared with each other, never used as dates."""
+    return motg._timestamp_key(value, path)
 
 
 def build_manifest(pkg: dict, previous_package_blake3: str | None = None) -> dict:
@@ -337,7 +330,7 @@ def write_new_file(path, data: bytes) -> str:
     explicit new-file acts (seal --out, extract-l1 --out): a file
     that appears after a caller's existence check is never
     overwritten unseen (no check-then-save race)."""
-    path = Path(path)
+    path = motg._check_path(path, "write")
     if path.is_symlink():
         _refuse("write: destination is a symlink; refusing")
     try:
@@ -368,7 +361,7 @@ def save_envelope(path, env: dict, create_only: bool = False) -> str:
     records, updated_at not backwards, and link the previous hash.
     create_only refuses any existing destination (seal --out)."""
     data = envelope_bytes(env)
-    path = Path(path)
+    path = motg._check_path(path, "save")
     if path.is_symlink():
         _refuse("save: destination is a symlink; refusing to write through it")
     if create_only:
@@ -402,13 +395,13 @@ def save_envelope(path, env: dict, create_only: bool = False) -> str:
 def transfer(src, dest) -> str:
     """Byte-for-byte copy of an L1 or L2 file; refuse overwrite of
     different bytes and symlinked destinations (as L1 transfer)."""
+    dest = motg._check_path(dest, "transfer")
     obj, data, level = read_any(src)
-    dest = Path(dest)
     if dest.is_symlink():
         _refuse("transfer: destination is a symlink; refusing")
     if dest.is_dir() or not dest.name.endswith(".motg.json"):
         dest.mkdir(parents=True, exist_ok=True)
-        dest = dest / Path(src).name
+        dest = dest / motg._check_path(src, "transfer").name
         if dest.is_symlink():
             _refuse("transfer: destination is a symlink; refusing")
     if dest.exists():

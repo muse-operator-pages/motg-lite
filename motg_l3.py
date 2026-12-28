@@ -61,7 +61,6 @@ import re
 import secrets
 import stat
 import sys
-from pathlib import Path
 
 import motg
 import motg_l2
@@ -88,6 +87,16 @@ _AUTH_OPTIONAL = {"signer_label"}
 # Private seed files are separate from packages, always. Format is
 # exactly 64 lowercase hex chars + one LF. Nothing else is accepted.
 
+def _check_key_bytes(value, what: str) -> bytes:
+    """OP-D-20261228-34: wrong-typed/short key material is a
+    MotgRefusal at the library boundary, never a bare
+    ValueError/TypeError from the Ed25519 primitive, and never
+    silently coerced (bytes(32) is not a public key)."""
+    if not isinstance(value, (bytes, bytearray)) or len(value) != 32:
+        _refuse(f"{what}: must be 32 bytes")
+    return bytes(value)
+
+
 def generate_seed() -> bytes:
     return secrets.token_bytes(32)
 
@@ -95,9 +104,8 @@ def generate_seed() -> bytes:
 def write_key_file(path, seed: bytes) -> str:
     """Create a private seed file O_EXCL 0600; never overwrite,
     never follow a symlink. Returns the public key hex."""
-    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
-        _refuse("key: seed must be 32 bytes")
-    path = Path(path)
+    seed = _check_key_bytes(seed, "key: seed")
+    path = motg._check_path(path, "key")
     if path.is_symlink():
         _refuse("key: destination is a symlink; refusing")
     data = (bytes(seed).hex() + "\n").encode("ascii")
@@ -125,7 +133,7 @@ def load_seed(path) -> bytes:
     """Load a private seed file, fail closed: symlink refused,
     regular file only, bounded, group/world access refused,
     exact hex64+LF form only."""
-    path = Path(path)
+    path = motg._check_path(path, "key")
     if path.is_symlink():
         _refuse("key: key file is a symlink; refusing")
     try:
@@ -149,13 +157,13 @@ def load_seed(path) -> bytes:
 
 
 def public_key_hex(seed: bytes) -> str:
-    return public_key_from_seed(seed).hex()
+    return public_key_from_seed(_check_key_bytes(seed, "seed")).hex()
 
 
 def fingerprint(public_key: bytes) -> str:
     """BLAKE3-256 of the raw public key bytes, full hex-64. A
     comparison aid for a trusted copy, not an identity claim."""
-    return blake3_256_hex(bytes(public_key))
+    return blake3_256_hex(_check_key_bytes(public_key, "public_key"))
 
 
 # ---------------------------------------------------------------- envelope
@@ -164,7 +172,7 @@ def _write_new_file(path, data: bytes) -> str:
     """Create O_EXCL 0600 + fsync + readback-compare (L3 bound).
     Same posture as motg_l2.write_new_file, whose readback cap is
     the L2 limit and would refuse a maximal L3 envelope."""
-    path = Path(path)
+    path = motg._check_path(path, "write")
     if path.is_symlink():
         _refuse("write: destination is a symlink; refusing")
     try:
@@ -206,10 +214,13 @@ def _check_signer_label(value) -> None:
     # label) at validation too, so a foreign signer cannot embed a
     # seed here and have this reader call it authentic. Format
     # characters (bidi/zero-width) are refused: they can hide text.
+    # OP-D-20261228-32: category Cc covers C0, DEL, and the C1
+    # controls U+0080-U+009F (incl. U+0085 NEL) that an
+    # ord<0x20/==0x7F check missed; Cf covers bidi controls
+    # (U+202E, U+2066-U+2069, U+200E/200F, U+061C).
     if not isinstance(value, str) or not value or \
             len(value) > MAX_SIGNER_LABEL or \
-            any(ord(c) < 0x20 or ord(c) == 0x7F or
-                unicodedata.category(c) in ("Cf", "Zl", "Zp")
+            any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
                 for c in value) or _HEX_RUN_RE.search(value):
         _refuse("authenticity.signer_label: must be a non-empty "
                 f"string of at most {MAX_SIGNER_LABEL} chars, "
@@ -235,18 +246,18 @@ def sign_envelope(l2_env: dict, seed: bytes,
     motg_l2.validate_envelope(l2_env)
     if signer_label is not None:
         _check_signer_label(signer_label)
-    if isinstance(seed, (bytes, bytearray)) and len(seed) == 32:
-        seed_hex = bytes(seed).hex()
-        carried = motg_l2._canonical_json_bytes(l2_env).lower()
-        if seed_hex.encode("ascii") in carried:
-            _refuse("package content carries the signing seed; "
-                    "remove it — L3 is plaintext")
-        if signer_label is not None:
-            squashed = re.sub(r"[^0-9a-f]", "", signer_label.lower())
-            if seed_hex in squashed:
-                _refuse("authenticity.signer_label carries the "
-                        "signing seed; a label is not key material "
-                        "— L3 is plaintext")
+    seed = _check_key_bytes(seed, "seed")
+    seed_hex = seed.hex()
+    carried = motg_l2._canonical_json_bytes(l2_env).lower()
+    if seed_hex.encode("ascii") in carried:
+        _refuse("package content carries the signing seed; "
+                "remove it — L3 is plaintext")
+    if signer_label is not None:
+        squashed = re.sub(r"[^0-9a-f]", "", signer_label.lower())
+        if seed_hex in squashed:
+            _refuse("authenticity.signer_label carries the "
+                    "signing seed; a label is not key material "
+                    "— L3 is plaintext")
     public = public_key_from_seed(seed)
     env = {
         "authenticity": {
@@ -438,6 +449,7 @@ def append_records(env: dict, new_records, seed: bytes,
     must match the envelope's public key: a different signer
     cannot silently continue someone else's signed history."""
     validate_envelope(env)
+    seed = _check_key_bytes(seed, "seed")
     if public_key_from_seed(seed).hex() != \
             env["authenticity"]["public_key"]:
         _refuse("append: key does not match envelope public_key — "
@@ -463,7 +475,7 @@ def save_envelope(path, env: dict, create_only: bool = False) -> str:
     existing file (signer change over history is refused).
     create_only refuses any existing destination (seal --out)."""
     data = envelope_bytes(env)
-    path = Path(path)
+    path = motg._check_path(path, "save")
     if path.is_symlink():
         _refuse("save: destination is a symlink; refusing to write through it")
     if create_only or not path.exists():
@@ -499,13 +511,13 @@ def save_envelope(path, env: dict, create_only: bool = False) -> str:
 def transfer(src, dest) -> str:
     """Byte-for-byte copy of an L1/L2/L3 file; refuse overwrite of
     different bytes and symlinked destinations (as L1/L2)."""
+    dest = motg._check_path(dest, "transfer")
     _obj, data, _level = read_any(src)
-    dest = Path(dest)
     if dest.is_symlink():
         _refuse("transfer: destination is a symlink; refusing")
     if dest.is_dir() or not dest.name.endswith(".motg.json"):
         dest.mkdir(parents=True, exist_ok=True)
-        dest = dest / Path(src).name
+        dest = dest / motg._check_path(src, "transfer").name
         if dest.is_symlink():
             _refuse("transfer: destination is a symlink; refusing")
     if dest.exists():
