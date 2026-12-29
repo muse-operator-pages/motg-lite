@@ -52,9 +52,9 @@ see its honest limits).
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import re
-import unicodedata
 import json
 import os
 import re
@@ -205,27 +205,68 @@ def _signed_range_bytes(env: dict) -> bytes:
     return DOMAIN + motg_l2._canonical_json_bytes(unsigned)
 
 
-_HEX_RUN_RE = re.compile(r"[0-9a-fA-F]{64,}")
 
 
 def _check_signer_label(value) -> None:
-    # OP-D-20261228-29: a label is a human name, never key material.
-    # Refuse seed-shaped hex (64+ run, either case, anywhere in the
-    # label) at validation too, so a foreign signer cannot embed a
-    # seed here and have this reader call it authentic. Format
-    # characters (bidi/zero-width) are refused: they can hide text.
-    # OP-D-20261228-32: category Cc covers C0, DEL, and the C1
-    # controls U+0080-U+009F (incl. U+0085 NEL) that an
-    # ord<0x20/==0x7F check missed; Cf covers bidi controls
-    # (U+202E, U+2066-U+2069, U+200E/200F, U+061C).
-    if not isinstance(value, str) or not value or \
-            len(value) > MAX_SIGNER_LABEL or \
-            any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
-                for c in value) or _HEX_RUN_RE.search(value):
-        _refuse("authenticity.signer_label: must be a non-empty "
-                f"string of at most {MAX_SIGNER_LABEL} chars, "
-                "no control/format characters, and never "
-                "seed-shaped hex (a label is not key material)")
+    # OP-D-20261228-29/32: a label is a human name, never key
+    # material; seed-shaped hex and control/format characters
+    # (Cc incl. C1, Cf incl. bidi) are refused at validation too,
+    # so a foreign signer cannot embed a seed here and have this
+    # reader call it authentic. OP-D-20261228-59: the same screen
+    # (motg._check_label) now guards owner_label at L1, so both
+    # labels share one rule; separator-split seed shape included.
+    motg._check_label(value, "authenticity.signer_label")
+
+
+def _carries_seed(text: str, seed: bytes) -> bool:
+    """OP-D-20261228-57: does text carry this seed in a readily
+    recoverable encoding? Contiguous hex was already refused;
+    separator-split hex (dashes/spaces/colons/newlines between
+    groups) and base64 (standard/urlsafe, padded or not, split
+    by separators) signed and read back authentic. Detection
+    squashes the text to each encoding's alphabet before
+    searching, so separators anywhere cannot hide the seed.
+    Also: base64 of the seed's hex form, and the raw seed bytes
+    as latin-1 code points in text. Squashing concatenates
+    unrelated characters too, so a chance 43+/64-char exact
+    match is negligible — and fail-closed is the right side.
+    Named limit: a seed deliberately split across separate
+    fields is not detected by this screen."""
+    seed_hex = seed.hex()
+    if seed_hex in re.sub(r"[^0-9a-f]", "", text.lower()):
+        return True
+    squashed_b64 = re.sub(r"[^A-Za-z0-9+/=_-]", "", text)
+    for raw in (seed, seed_hex.encode("ascii")):
+        for encoded in (base64.b64encode(raw),
+                        base64.urlsafe_b64encode(raw)):
+            form = encoded.decode("ascii")
+            if form in squashed_b64 or \
+                    form.rstrip("=") in squashed_b64:
+                return True
+    if "".join(chr(b) for b in seed) in text:
+        return True
+    # Seed as one big integer (decimal) in content.data.
+    return str(int.from_bytes(seed, "big")) in text or \
+        str(int.from_bytes(seed, "little")) in text
+
+
+def _all_strings(value) -> list:
+    """Every string (keys and values) in a JSON structure,
+    iteratively. Seed screening runs over the decoded strings,
+    not only canonical bytes: canonical JSON escapes a newline
+    separator as backslash-n, and the 'n' would break a squashed
+    base64 search that the decoded value does not."""
+    out, stack = [], [value]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, dict):
+            stack.extend(value.keys())
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return out
 
 
 def sign_package(pkg: dict, seed: bytes,
@@ -247,17 +288,20 @@ def sign_envelope(l2_env: dict, seed: bytes,
     if signer_label is not None:
         _check_signer_label(signer_label)
     seed = _check_key_bytes(seed, "seed")
-    seed_hex = seed.hex()
-    carried = motg_l2._canonical_json_bytes(l2_env).lower()
-    if seed_hex.encode("ascii") in carried:
+    # OP-D-20261228-57: contiguous, separator-split, and base64
+    # forms of the seed anywhere in the package (owner_label
+    # included — it is inside the canonical bytes) or in the
+    # signer label refuse signing; L3 is plaintext, so a carried
+    # seed would be published to every reader as "authentic".
+    carried = motg_l2._canonical_json_bytes(l2_env).decode("utf-8") \
+        + "\n" + "\n".join(_all_strings(l2_env))
+    if _carries_seed(carried, seed):
         _refuse("package content carries the signing seed; "
                 "remove it — L3 is plaintext")
-    if signer_label is not None:
-        squashed = re.sub(r"[^0-9a-f]", "", signer_label.lower())
-        if seed_hex in squashed:
-            _refuse("authenticity.signer_label carries the "
-                    "signing seed; a label is not key material "
-                    "— L3 is plaintext")
+    if signer_label is not None and _carries_seed(signer_label, seed):
+        _refuse("authenticity.signer_label carries the "
+                "signing seed; a label is not key material "
+                "— L3 is plaintext")
     public = public_key_from_seed(seed)
     env = {
         "authenticity": {

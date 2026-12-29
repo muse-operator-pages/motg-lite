@@ -41,6 +41,7 @@ import re
 import stat
 import tempfile
 import sys
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -200,6 +201,37 @@ def _check_string(value, path: str) -> None:
         _refuse(f"{path}: must be a string")
 
 
+MAX_LABEL = 128
+_HEX_RUN_RE = re.compile(r"[0-9a-fA-F]{64,}")
+
+
+def _check_label(value, path: str) -> None:
+    """OP-D-20261228-59: a human label (owner_label here,
+    signer_label at L3) is never key material and never carries
+    text-hiding characters. Refuse empty/overlong labels,
+    control/format characters (Cc covers C0/DEL/C1 incl. U+0085
+    NEL; Cf covers bidi controls U+202E/U+2066-U+2069/U+200E/
+    U+200F/U+061C; Zl/Zp are line/paragraph separators), and
+    seed-shaped hex: a 64+ hex run, or a label made only of hex
+    digits and separators carrying 64+ hex digits (separator-
+    split seed shape). Screening at L1 validation means no
+    level (readable/intact/authentic) is earned with such a
+    label, whoever signed it."""
+    if not isinstance(value, str) or not value or \
+            len(value) > MAX_LABEL or \
+            any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+                for c in value) or _HEX_RUN_RE.search(value):
+        _refuse(f"{path}: must be a non-empty string of at most "
+                f"{MAX_LABEL} chars, no control/format "
+                "characters, and never seed-shaped hex (a label "
+                "is not key material)")
+    squashed = re.sub(r"[^0-9a-fA-F]", "", value)
+    if len(squashed) >= 64 and \
+            re.fullmatch(r"[0-9a-fA-F][0-9a-fA-F .:_-]*", value):
+        _refuse(f"{path}: separator-split seed-shaped hex "
+                "refused (a label is not key material)")
+
+
 def validate_record(record, path: str = "record") -> None:
     _exact_keys(record, _RECORD_REQUIRED, _RECORD_OPTIONAL, path)
     _check_uuid4(record["record_id"], f"{path}.record_id")
@@ -256,7 +288,7 @@ def _validate_structural(pkg) -> dict:
         _refuse("package.updated_at: earlier than created_at — "
                 "refusing (timestamps must cohere)")
     if "owner_label" in pkg:
-        _check_string(pkg["owner_label"], "package.owner_label")
+        _check_label(pkg["owner_label"], "package.owner_label")
 
     records = pkg["records"]
     if not isinstance(records, list):
@@ -264,9 +296,37 @@ def _validate_structural(pkg) -> dict:
     if len(records) > MAX_RECORDS:
         _refuse(f"package.records: over {MAX_RECORDS} record limit")
 
+    # OP-D-20261228-58: record chronology is bound to the package
+    # chronology. Writer claims must cohere: every recorded_at
+    # lies within [created_at, updated_at] and recorded_at never
+    # moves backwards in array (append) order — a 2026 package
+    # carrying 2020-then-2019 records is not readable at any
+    # level. Full fractional precision via _timestamp_key.
+    created_key = _timestamp_key(pkg["created_at"],
+                                 "package.created_at")
+    updated_key = _timestamp_key(pkg["updated_at"],
+                                 "package.updated_at")
     seen: dict[str, int] = {}
+    prev_recorded_key = None
     for i, record in enumerate(records):
         validate_record(record, f"records[{i}]")
+        recorded_key = _timestamp_key(record["recorded_at"],
+                                      f"records[{i}].recorded_at")
+        if recorded_key < created_key:
+            _refuse(f"records[{i}].recorded_at: earlier than "
+                    "package created_at — refusing (record "
+                    "chronology must cohere)")
+        if recorded_key > updated_key:
+            _refuse(f"records[{i}].recorded_at: later than "
+                    "package updated_at — refusing (record "
+                    "chronology must cohere)")
+        if prev_recorded_key is not None and \
+                recorded_key < prev_recorded_key:
+            _refuse(f"records[{i}].recorded_at: earlier than "
+                    "the previous record — refusing (array order "
+                    "is append order; chronology never moves "
+                    "backwards)")
+        prev_recorded_key = recorded_key
         rid = record["record_id"]
         if rid in seen:
             _refuse(f"records[{i}]: duplicate record_id {rid}")
@@ -417,9 +477,24 @@ def _prepare_record(record, recorded_at: str | None) -> dict:
 def create_package(records, owner_label: str | None = None,
                    package_id: str | None = None,
                    created_at: str | None = None) -> dict:
-    """Build a new L1 package dict (validate via canonical_bytes)."""
+    """Build a new L1 package dict (validate via canonical_bytes).
+
+    OP-D-20261228-58: updated_at advances to the latest
+    recorded_at when records were recorded after created_at, so
+    the writer never emits a package its own reader refuses.
+    Records recorded before created_at still refuse: set
+    created_at at or before the earliest record."""
     records = _check_records_arg(records, "create", allow_empty=True)
     ts = created_at if created_at is not None else _now_z()
+    prepared = [_prepare_record(r, ts) for r in records]
+    updated = ts
+    for record in prepared:
+        if isinstance(record, dict) and \
+                isinstance(record.get("recorded_at"), str) and \
+                _timestamp_key(record["recorded_at"],
+                               "record.recorded_at") > \
+                _timestamp_key(updated, "package.updated_at"):
+            updated = record["recorded_at"]
     pkg = {
         "created_at": ts,
         "declared_level": DECLARED_LEVEL,
@@ -427,8 +502,8 @@ def create_package(records, owner_label: str | None = None,
         "motg": MOTG,
         "package_id": package_id if package_id is not None
         else str(uuid.uuid4()),
-        "records": [_prepare_record(r, ts) for r in records],
-        "updated_at": ts,
+        "records": prepared,
+        "updated_at": updated,
     }
     if owner_label is not None:
         pkg["owner_label"] = owner_label
@@ -452,9 +527,20 @@ def append_records(pkg: dict, new_records,
         # OP-D-20261228-30: L1 append mirrors the L2/L3 controls.
         _refuse("append: updated_at moves backwards — refusing")
     out = copy.deepcopy(pkg)
-    out["records"] = list(pkg["records"]) + [
-        _prepare_record(r, ts) for r in new_records]
-    out["updated_at"] = ts
+    prepared = [_prepare_record(r, ts) for r in new_records]
+    out["records"] = list(pkg["records"]) + prepared
+    # OP-D-20261228-58: updated_at advances to the latest new
+    # recorded_at (never backwards past ts, checked above), so
+    # the writer never emits a chronology its reader refuses.
+    updated = ts
+    for record in prepared:
+        if isinstance(record, dict) and \
+                isinstance(record.get("recorded_at"), str) and \
+                _timestamp_key(record["recorded_at"],
+                               "record.recorded_at") > \
+                _timestamp_key(updated, "package.updated_at"):
+            updated = record["recorded_at"]
+    out["updated_at"] = updated
     validate_package(out)
     return out
 
