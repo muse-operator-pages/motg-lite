@@ -362,34 +362,38 @@ def save_envelope(path, env: dict, create_only: bool = False) -> str:
     create_only refuses any existing destination (seal --out)."""
     data = envelope_bytes(env)
     path = motg._check_path(path, "save")
-    if path.is_symlink():
-        _refuse("save: destination is a symlink; refusing to write through it")
-    if create_only:
-        return write_new_file(path, data)
-    if not path.exists():
-        return write_new_file(path, data)
-    old_obj, old_data, old_level = read_any(path)
-    if old_data == data:
-        return "no-op"
-    if old_level != 2:
-        _refuse("save: existing file is L1; sealing it is the "
-                "explicit `seal` act, not an overwrite")
-    motg._check_append_only(old_obj["package"], env["package"])
-    if len(env["package"]["records"]) <= len(old_obj["package"]["records"]):
-        _refuse("save: no record growth — a metadata-only re-seal "
-                "does not overwrite history")
-    if _parse_timestamp(env["package"]["updated_at"],
-                        "package.updated_at") < \
-            _parse_timestamp(old_obj["package"]["updated_at"],
-                             "package.updated_at"):
-        _refuse("save: updated_at moves backwards — refusing")
-    prev = env["integrity"]["manifest"].get("previous_package_blake3")
-    if prev != old_obj["integrity"]["manifest"]["package_blake3"]:
-        _refuse("save: previous_package_blake3 does not link the "
-                "existing package hash — conflict, refusing")
-    mode = stat.S_IMODE(path.stat().st_mode)
-    motg._atomic_write(path, data, mode)
-    return "written"
+    # OP-D-20261229-17: same save lock as L1 -- check and
+    # replace are atomic against a concurrent save; the loser
+    # refuses instead of acking a lost append.
+    with motg._save_lock(path):
+        if path.is_symlink():
+            _refuse("save: destination is a symlink; refusing to write through it")
+        if create_only:
+            return write_new_file(path, data)
+        if not path.exists():
+            return write_new_file(path, data)
+        old_obj, old_data, old_level = read_any(path)
+        if old_data == data:
+            return "no-op"
+        if old_level != 2:
+            _refuse("save: existing file is L1; sealing it is the "
+                    "explicit `seal` act, not an overwrite")
+        motg._check_append_only(old_obj["package"], env["package"])
+        if len(env["package"]["records"]) <= len(old_obj["package"]["records"]):
+            _refuse("save: no record growth — a metadata-only re-seal "
+                    "does not overwrite history")
+        if _parse_timestamp(env["package"]["updated_at"],
+                            "package.updated_at") < \
+                _parse_timestamp(old_obj["package"]["updated_at"],
+                                 "package.updated_at"):
+            _refuse("save: updated_at moves backwards — refusing")
+        prev = env["integrity"]["manifest"].get("previous_package_blake3")
+        if prev != old_obj["integrity"]["manifest"]["package_blake3"]:
+            _refuse("save: previous_package_blake3 does not link the "
+                    "existing package hash — conflict, refusing")
+        mode = stat.S_IMODE(path.stat().st_mode)
+        motg._atomic_write(path, data, mode)
+        return "written"
 
 
 def transfer(src, dest) -> str:

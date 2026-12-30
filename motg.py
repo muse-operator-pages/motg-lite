@@ -34,6 +34,7 @@ only, no network code, no cryptographic code.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import os
@@ -41,6 +42,7 @@ import re
 import stat
 import tempfile
 import sys
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -73,7 +75,9 @@ _PROVENANCE_REQUIRED = {"by"}
 _PROVENANCE_OPTIONAL = {"label", "provider"}
 
 # No field may say these as a boolean (locks). Checked recursively,
-# including inside content.data.
+# including inside content.data. OP-D-20261229-12: the key match is
+# case-insensitive (casefold) -- {"Verified": true} is the same
+# forbidden claim as {"verified": true}, in any nesting.
 _FORBIDDEN_BOOL_KEYS = {"signed", "verified", "encrypted", "trusted"}
 
 
@@ -110,7 +114,7 @@ def _check_no_floats_nulls(value, path: str) -> None:
                     k.encode("utf-8")
                 except UnicodeEncodeError:
                     _refuse(f"{path}: object key is not encodable as UTF-8")
-                if k in _FORBIDDEN_BOOL_KEYS and isinstance(v, bool):
+                if k.casefold() in _FORBIDDEN_BOOL_KEYS and isinstance(v, bool):
                     _refuse(f"{path}.{k}: boolean claim fields are forbidden")
                 stack.append((v, f"{path}.{k}"))
         elif isinstance(value, list):
@@ -207,7 +211,8 @@ _HEX_RUN_RE = re.compile(r"[0-9a-fA-F]{64,}")
 
 def _check_label(value, path: str) -> None:
     """OP-D-20261228-59: a human label (owner_label here,
-    signer_label at L3) is never key material and never carries
+    signer_label at L3, and OP-D-20261229-04 provenance
+    by/label/provider) is never key material and never carries
     text-hiding characters. Refuse empty/overlong labels,
     control/format characters (Cc covers C0/DEL/C1 incl. U+0085
     NEL; Cf covers bidi controls U+202E/U+2066-U+2069/U+200E/
@@ -257,12 +262,20 @@ def validate_record(record, path: str = "record") -> None:
     prov = record["provenance"]
     _exact_keys(prov, _PROVENANCE_REQUIRED, _PROVENANCE_OPTIONAL,
                 f"{path}.provenance")
-    _check_string(prov["by"], f"{path}.provenance.by")
+    # OP-D-20261229-04: provenance by/label/provider are human
+    # labels, screened exactly like owner_label (non-empty,
+    # <=128 chars, no control/format/bidi, never seed-shaped
+    # hex). Screening here, at L1 validation, means no level
+    # (readable/intact/authentic) is earned with a bidi or
+    # seed-shaped provenance field, whoever signed it; the
+    # signer refuses it too because signing validates first.
+    # provenance.provider may name a vendor; never fetched, and
+    # an unknown provider must not make the file unreadable --
+    # so no allow-list, only the label screen.
+    _check_label(prov["by"], f"{path}.provenance.by")
     for opt in ("label", "provider"):
         if opt in prov:
-            _check_string(prov[opt], f"{path}.provenance.{opt}")
-    # provenance.provider may name a vendor; never fetched, and an unknown
-    # provider must not make the file unreadable — so no allow-list.
+            _check_label(prov[opt], f"{path}.provenance.{opt}")
 
 
 def _validate_structural(pkg) -> dict:
@@ -636,6 +649,91 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
     _fsync_dir(path.parent)
 
 
+@contextlib.contextmanager
+def _save_lock(path: Path):
+    """OP-D-20261229-17: serialize the check-then-replace save.
+
+    Two concurrent saves from the same base both used to ack
+    "written" while one append was silently lost (each checked
+    against the old file, then replaced it). The whole
+    read-check-write now runs under an exclusive lock, and the
+    append-only check re-runs against the file as it stands
+    inside the lock: the loser refuses, never acks a lost
+    append. Primary lock is flock on the destination directory
+    (no sidecar file; released by the OS if the holder dies).
+    Where flock is unavailable or unsupported (e.g. some
+    removable filesystems), fall back to an O_EXCL sidecar
+    lock file: a contender that cannot take it refuses
+    fail-closed instead of racing. A stale sidecar left by a
+    crash on such a filesystem blocks saves until removed by
+    hand -- named limit, fail-closed side. Lock wait is
+    bounded; on timeout the save refuses, never acks."""
+    parent = path.parent if str(path.parent) else Path(".")
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY)
+    except OSError as exc:
+        _refuse(f"save: destination directory is not accessible "
+                f"({exc.strerror or exc})")
+    lock_file = None
+    flocked = False
+    try:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    fcntl.flock(dir_fd,
+                                fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    flocked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        _refuse("save: another save is in progress "
+                                "and did not finish; refusing "
+                                "rather than racing it (retry "
+                                "from the current file)")
+                    time.sleep(0.01)
+                except OSError:
+                    break  # flock unsupported here: sidecar below
+        if not flocked:
+            lock_path = parent / ("." + path.name + ".lock")
+            try:
+                fd = os.open(lock_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+            except FileExistsError:
+                _refuse("save: another save is in progress "
+                        "(lock file present); refusing rather "
+                        "than racing it (retry from the "
+                        "current file)")
+            except OSError as exc:
+                _refuse(f"save: cannot take save lock "
+                        f"({exc.strerror or exc}); refusing "
+                        "rather than racing")
+            lock_file = (fd, lock_path)
+        yield
+    finally:
+        if lock_file is not None:
+            fd, lock_path = lock_file
+            try:
+                os.close(fd)
+            finally:
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+        if flocked:
+            try:
+                import fcntl
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+        os.close(dir_fd)
+
+
 def save_package(path, pkg: dict) -> str:
     """Write pkg to path under the history rule. Returns 'written'/'no-op'.
 
@@ -645,17 +743,22 @@ def save_package(path, pkg: dict) -> str:
     """
     data = canonical_bytes(pkg)
     path = _check_path(path, "save")
-    if path.is_symlink():
-        _refuse("save: destination is a symlink; refusing to write through it")
-    mode = 0o600
-    if path.exists():
-        old_pkg, old_data = read_package(path)
-        if old_data == data:
-            return "no-op"
-        _check_append_only(old_pkg, pkg)
-        mode = stat.S_IMODE(path.stat().st_mode)
-    _atomic_write(path, data, mode)
-    return "written"
+    # OP-D-20261229-17: symlink/existence/append checks and the
+    # replace all run inside the save lock, against the file
+    # as it stands now -- not as it stood before a concurrent
+    # save landed.
+    with _save_lock(path):
+        if path.is_symlink():
+            _refuse("save: destination is a symlink; refusing to write through it")
+        mode = 0o600
+        if path.exists():
+            old_pkg, old_data = read_package(path)
+            if old_data == data:
+                return "no-op"
+            _check_append_only(old_pkg, pkg)
+            mode = stat.S_IMODE(path.stat().st_mode)
+        _atomic_write(path, data, mode)
+        return "written"
 
 
 def import_package(existing: bytes, incoming: bytes) -> bytes:

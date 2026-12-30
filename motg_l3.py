@@ -250,6 +250,39 @@ def _carries_seed(text: str, seed: bytes) -> bool:
         str(int.from_bytes(seed, "little")) in text
 
 
+def _carries_seed_int_list(value, seed: bytes) -> bool:
+    """OP-D-20261229-03: does any list in the structure carry
+    this seed as a list of byte-valued integers (the JSON form
+    of list(seed))? The string screen cannot see it: canonical
+    bytes render [157, 97, ...], no hex/base64 form appears,
+    yet the seed is trivially extractable. Walk iteratively
+    (adversarial nesting must refuse, never crash); in every
+    list, take its integer elements in order (booleans are not
+    byte values) and refuse if the seed bytes -- or reversed,
+    the other readily recoverable order -- appear as a
+    contiguous run. That covers the exact int-list, nested
+    int-lists, and a seed run embedded in a longer list.
+    Named limit (unchanged): a seed split across separate
+    fields/lists is not detected by this screen."""
+    forward = list(seed)
+    reverse = forward[::-1]
+    stack = [value]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            ints = [v for v in value
+                    if isinstance(v, int)
+                    and not isinstance(v, bool)]
+            for run in (forward, reverse):
+                for i in range(len(ints) - len(run) + 1):
+                    if ints[i:i + len(run)] == run:
+                        return True
+            stack.extend(value)
+    return False
+
+
 def _all_strings(value) -> list:
     """Every string (keys and values) in a JSON structure,
     iteratively. Seed screening runs over the decoded strings,
@@ -298,6 +331,12 @@ def sign_envelope(l2_env: dict, seed: bytes,
     if _carries_seed(carried, seed):
         _refuse("package content carries the signing seed; "
                 "remove it — L3 is plaintext")
+    # OP-D-20261229-03: the seed as a JSON int-list (nested or
+    # embedded) is invisible to the string screen; refuse it
+    # structurally, anywhere in the envelope being signed.
+    if _carries_seed_int_list(l2_env, seed):
+        _refuse("package content carries the signing seed as "
+                "an integer list; remove it — L3 is plaintext")
     if signer_label is not None and _carries_seed(signer_label, seed):
         _refuse("authenticity.signer_label carries the "
                 "signing seed; a label is not key material "
@@ -520,36 +559,40 @@ def save_envelope(path, env: dict, create_only: bool = False) -> str:
     create_only refuses any existing destination (seal --out)."""
     data = envelope_bytes(env)
     path = motg._check_path(path, "save")
-    if path.is_symlink():
-        _refuse("save: destination is a symlink; refusing to write through it")
-    if create_only or not path.exists():
-        return _write_new_file(path, data)
-    old_obj, old_data, old_level = read_any(path)
-    if old_data == data:
-        return "no-op"
-    if old_level != 3:
-        _refuse(f"save: existing file is L{old_level}; signing it "
-                "is the explicit `seal` act, not an overwrite")
-    if env["authenticity"]["public_key"] != \
-            old_obj["authenticity"]["public_key"]:
-        _refuse("save: signer public_key differs from existing "
-                "file — signer change over signed history refused")
-    motg._check_append_only(old_obj["package"], env["package"])
-    if len(env["package"]["records"]) <= len(old_obj["package"]["records"]):
-        _refuse("save: no record growth — a metadata-only re-sign "
-                "does not overwrite history")
-    if motg_l2._parse_timestamp(env["package"]["updated_at"],
-                                "package.updated_at") < \
-            motg_l2._parse_timestamp(old_obj["package"]["updated_at"],
-                                     "package.updated_at"):
-        _refuse("save: updated_at moves backwards — refusing")
-    prev = env["integrity"]["manifest"].get("previous_package_blake3")
-    if prev != old_obj["integrity"]["manifest"]["package_blake3"]:
-        _refuse("save: previous_package_blake3 does not link the "
-                "existing package hash — conflict, refusing")
-    mode = stat.S_IMODE(path.stat().st_mode)
-    motg._atomic_write(path, data, mode)
-    return "written"
+    # OP-D-20261229-17: same save lock as L1/L2 -- check and
+    # replace are atomic against a concurrent save; the loser
+    # refuses instead of acking a lost append.
+    with motg._save_lock(path):
+        if path.is_symlink():
+            _refuse("save: destination is a symlink; refusing to write through it")
+        if create_only or not path.exists():
+            return _write_new_file(path, data)
+        old_obj, old_data, old_level = read_any(path)
+        if old_data == data:
+            return "no-op"
+        if old_level != 3:
+            _refuse(f"save: existing file is L{old_level}; signing it "
+                    "is the explicit `seal` act, not an overwrite")
+        if env["authenticity"]["public_key"] != \
+                old_obj["authenticity"]["public_key"]:
+            _refuse("save: signer public_key differs from existing "
+                    "file — signer change over signed history refused")
+        motg._check_append_only(old_obj["package"], env["package"])
+        if len(env["package"]["records"]) <= len(old_obj["package"]["records"]):
+            _refuse("save: no record growth — a metadata-only re-sign "
+                    "does not overwrite history")
+        if motg_l2._parse_timestamp(env["package"]["updated_at"],
+                                    "package.updated_at") < \
+                motg_l2._parse_timestamp(old_obj["package"]["updated_at"],
+                                         "package.updated_at"):
+            _refuse("save: updated_at moves backwards — refusing")
+        prev = env["integrity"]["manifest"].get("previous_package_blake3")
+        if prev != old_obj["integrity"]["manifest"]["package_blake3"]:
+            _refuse("save: previous_package_blake3 does not link the "
+                    "existing package hash — conflict, refusing")
+        mode = stat.S_IMODE(path.stat().st_mode)
+        motg._atomic_write(path, data, mode)
+        return "written"
 
 
 def transfer(src, dest) -> str:
